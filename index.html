@@ -2,12 +2,14 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
 <title>Smart Medicine Box</title>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
 
 <style>
 * {
@@ -18,7 +20,7 @@ body {
     font-family: Arial, sans-serif;
     background: #f1f5f9;
     margin: 0;
-    padding: 16px;
+    padding: 15px;
     color: #1e293b;
 }
 
@@ -35,11 +37,6 @@ body {
     margin: 0;
 }
 
-.header p {
-    margin-bottom: 0;
-    opacity: 0.85;
-}
-
 .status {
     background: #fef3c7;
     color: #92400e;
@@ -52,7 +49,7 @@ body {
 
 .grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
 }
 
@@ -69,21 +66,10 @@ body {
 }
 
 .value {
-    font-size: 26px;
+    font-size: clamp(17px, 4vw, 26px);
     font-weight: bold;
     margin-top: 10px;
-}
-
-.temperature {
-    color: #ea580c;
-}
-
-.humidity {
-    color: #2563eb;
-}
-
-.box-status {
-    color: #16a34a;
+    overflow-wrap: anywhere;
 }
 
 .chart-card {
@@ -91,16 +77,30 @@ body {
     padding: 16px;
     margin-top: 15px;
     border-radius: 14px;
-    box-shadow: 0 3px 10px #0000000d;
 }
 
 .chart-container {
     position: relative;
-    height: 220px;
+    height: 230px;
 }
 
-h3 {
-    margin-top: 0;
+input, button {
+    width: 100%;
+    padding: 12px;
+    border-radius: 8px;
+    font-size: 16px;
+    margin-top: 10px;
+}
+
+input {
+    border: 1px solid #cbd5e1;
+}
+
+button {
+    background: #0f766e;
+    color: white;
+    border: none;
+    cursor: pointer;
 }
 
 .footer {
@@ -116,42 +116,55 @@ h3 {
 
 <div class="header">
     <h1>Smart Medicine Box</h1>
-    <p>IoT Monitoring Dashboard</p>
+    <p>IoT Real-Time Monitoring Dashboard</p>
 </div>
 
 <div class="status" id="mqttStatus">
-    EMQX: Not Connected | Simulation Mode
+    EMQX: Not Connected
+</div>
+
+<div class="card" style="margin-bottom:15px">
+    <strong>EMQX Dashboard Login</strong>
+
+    <input id="password" type="password"
+           placeholder="MQTT Dashboard Password">
+
+    <button id="connectBtn">Connect EMQX</button>
+    <button id="disconnectBtn">Disconnect</button>
 </div>
 
 <div class="grid">
 
     <div class="card">
         <div class="label">🌡️ Temperature</div>
-        <div class="value temperature" id="temp">
-            -- °C
-        </div>
+        <div class="value" id="temp"
+             style="color:#ea580c">-- °C</div>
     </div>
 
     <div class="card">
         <div class="label">💧 Humidity</div>
-        <div class="value humidity" id="hum">
-            -- %
-        </div>
+        <div class="value" id="hum"
+             style="color:#2563eb">-- %</div>
     </div>
 
     <div class="card">
         <div class="label">🔒 Medicine Box</div>
-        <div class="value box-status" id="box">
-            Closed
-        </div>
+        <div class="value" id="door">Unknown</div>
     </div>
 
     <div class="card">
-        <div class="label">🕒 Last Update</div>
-        <div class="value" id="lastUpdate"
-             style="font-size:20px">
-            --:--:--
-        </div>
+        <div class="label">📡 ESP32 Status</div>
+        <div class="value" id="device">Unknown</div>
+    </div>
+
+    <div class="card">
+        <div class="label">🔔 Reminder Status</div>
+        <div class="value" id="reminder">--</div>
+    </div>
+
+    <div class="card">
+        <div class="label">🕒 Last Sensor Update</div>
+        <div class="value" id="lastUpdate">--:--:--</div>
     </div>
 
 </div>
@@ -170,6 +183,27 @@ h3 {
     </div>
 </div>
 
+<div class="chart-card">
+    <h3>💊 Medicine Schedule</h3>
+
+    <p>🌅 Morning:
+        <strong id="morning">--:--</strong>
+    </p>
+
+    <p>☀️ Afternoon:
+        <strong id="afternoon">--:--</strong>
+    </p>
+
+    <p>🌙 Night:
+        <strong id="night">--:--</strong>
+    </p>
+</div>
+
+<div class="chart-card">
+    <h3>📋 Box Access History</h3>
+    <div id="history">No new activity</div>
+</div>
+
 <div class="footer">
     ESP32 | EMQX Serverless | Chart.js
     <br><br>
@@ -178,10 +212,31 @@ h3 {
 
 <script>
 
-function createChart(id, label, color, background) {
+// ====================================
+// EMQX CONFIGURATION
+// ====================================
 
-    return new Chart(document.getElementById(id), {
-        type: 'line',
+const BROKER =
+    "wss://p1d7ed16.aka.eu-central-1.emqxsl.com:8084/mqtt";
+
+const USERNAME = "medicine_dashboard";
+
+let mqttClient = null;
+let lastReading = {};
+let deviceOnline = false;
+let subscribed = false;
+
+const el = id => document.getElementById(id);
+
+// ====================================
+// CHART.JS
+// ====================================
+
+function createChart(id, label, color, bg) {
+
+    return new Chart(el(id), {
+
+        type: "line",
 
         data: {
             labels: [],
@@ -189,11 +244,11 @@ function createChart(id, label, color, background) {
                 label: label,
                 data: [],
                 borderColor: color,
-                backgroundColor: background,
+                backgroundColor: bg,
                 borderWidth: 2,
+                tension: 0.3,
                 fill: true,
-                tension: 0.4,
-                pointRadius: 3
+                pointRadius: 2
             }]
         },
 
@@ -217,83 +272,304 @@ function createChart(id, label, color, background) {
 }
 
 const tempChart = createChart(
-    'temperatureChart',
-    'Temperature (°C)',
-    '#ea580c',
-    'rgba(234,88,12,0.12)'
+    "temperatureChart",
+    "Temperature (°C)",
+    "#ea580c",
+    "rgba(234,88,12,0.12)"
 );
 
 const humChart = createChart(
-    'humidityChart',
-    'Humidity (%)',
-    '#2563eb',
-    'rgba(37,99,235,0.12)'
+    "humidityChart",
+    "Humidity (%)",
+    "#2563eb",
+    "rgba(37,99,235,0.12)"
 );
 
-function addData(chart, time, value) {
+function addData(chart, value) {
 
-    chart.data.labels.push(time);
+    chart.data.labels.push(getTime());
     chart.data.datasets[0].data.push(value);
 
-    if (chart.data.labels.length > 20) {
+    // Keep the latest 60 readings
+    if (chart.data.labels.length > 60) {
         chart.data.labels.shift();
         chart.data.datasets[0].data.shift();
     }
 
-    chart.update('none');
+    chart.update("none");
 }
 
-function updateDashboard(temperature, humidity, boxState) {
+function getTime() {
 
-    const time = new Date().toLocaleTimeString(
-        'en-MY',
-        {
-            timeZone: 'Asia/Kuala_Lumpur',
+    return new Date().toLocaleTimeString(
+        "en-MY", {
+            timeZone: "Asia/Kuala_Lumpur",
             hour12: false
         }
     );
-
-    document.getElementById('temp').textContent =
-        temperature.toFixed(1) + ' °C';
-
-    document.getElementById('hum').textContent =
-        humidity.toFixed(1) + ' %';
-
-    document.getElementById('box').textContent =
-        boxState;
-
-    document.getElementById('box').style.color =
-        boxState === 'Closed' ? '#16a34a' : '#dc2626';
-
-    document.getElementById('lastUpdate').textContent =
-        time;
-
-    addData(tempChart, time, temperature);
-    addData(humChart, time, humidity);
 }
 
-// ===================================
-// SIMULATION MODE
-// ===================================
+function resetReadings() {
 
-function simulateData() {
+    lastReading = {};
 
-    const temperature = 25 + Math.random() * 5;
-
-    const humidity = 55 + Math.random() * 15;
-
-    const boxState = 'Closed';
-
-    updateDashboard(
-        temperature,
-        humidity,
-        boxState
-    );
+    el("temp").textContent = "N/A";
+    el("hum").textContent = "N/A";
+    el("door").textContent = "Unknown";
+    el("reminder").textContent = "--";
+    el("lastUpdate").textContent = "--:--:--";
 }
 
-simulateData();
+// ====================================
+// MQTT CONNECTION
+// ====================================
 
-setInterval(simulateData, 5000);
+el("connectBtn").onclick = function () {
+
+    const password = el("password").value;
+
+    if (!password) {
+        alert("Please enter MQTT dashboard password.");
+        return;
+    }
+
+    if (mqttClient) {
+        mqttClient.removeAllListeners();
+        mqttClient.end(true);
+    }
+
+    deviceOnline = false;
+    subscribed = false;
+
+    resetReadings();
+
+    el("device").textContent = "Unknown";
+    el("mqttStatus").textContent = "Connecting to EMQX...";
+
+    mqttClient = mqtt.connect(BROKER, {
+
+        clientId: "Dashboard_" +
+            Math.random().toString(16).slice(2),
+
+        username: USERNAME,
+        password: password,
+        clean: true,
+        connectTimeout: 10000,
+        reconnectPeriod: 0
+    });
+
+    el("password").value = "";
+
+    mqttClient.on("connect", function () {
+
+        el("mqttStatus").textContent =
+            "EMQX Connected | Subscribing...";
+
+        mqttClient.subscribe([
+
+            "medicine/temperature",
+            "medicine/humidity",
+            "medicine/door",
+            "medicine/status",
+            "medicine/reminder",
+            "medicine/morning",
+            "medicine/afternoon",
+            "medicine/night",
+            "medicine/history"
+
+        ], function (err, granted) {
+
+            if (err || !granted ||
+                granted.some(g => g.qos >= 128)) {
+
+                el("mqttStatus").textContent =
+                    "Subscription Failed - Check Authorization";
+
+                mqttClient.end(true);
+                return;
+            }
+
+            subscribed = true;
+
+            el("mqttStatus").textContent =
+                "EMQX Connected | MQTT Subscribed";
+
+            el("mqttStatus").style.background =
+                "#dcfce7";
+
+            el("mqttStatus").style.color =
+                "#166534";
+        });
+    });
+
+    // ====================================
+    // RECEIVE MQTT DATA
+    // ====================================
+
+    mqttClient.on("message", function (
+        topic, message, packet
+    ) {
+
+        const value = message.toString().trim();
+
+        switch (topic) {
+
+            case "medicine/temperature":
+            case "medicine/humidity":
+
+                const isTemp =
+                    topic === "medicine/temperature";
+
+                const id = isTemp ? "temp" : "hum";
+                const number = Number(value);
+
+                if (value === "" ||
+                    !Number.isFinite(number) ||
+                    (!isTemp && (number < 0 || number > 100))) {
+
+                    delete lastReading[id];
+                    el(id).textContent = "N/A";
+                    break;
+                }
+
+                // Only graph newly published sensor data
+                if (!packet.retain && deviceOnline) {
+
+                    lastReading[id] = Date.now();
+
+                    el(id).textContent =
+                        number.toFixed(1) +
+                        (isTemp ? " °C" : " %");
+
+                    addData(
+                        isTemp ? tempChart : humChart,
+                        number
+                    );
+
+                    el("lastUpdate").textContent =
+                        getTime();
+                }
+
+                break;
+
+            case "medicine/door":
+
+                el("door").textContent =
+                    deviceOnline ? value : "Unknown";
+
+                el("door").style.color =
+                    value === "CLOSED"
+                        ? "#16a34a" : "#dc2626";
+
+                break;
+
+            case "medicine/status":
+
+                deviceOnline = value === "ONLINE";
+
+                el("device").textContent = value;
+
+                el("device").style.color =
+                    deviceOnline
+                        ? "#16a34a" : "#dc2626";
+
+                if (!deviceOnline) resetReadings();
+
+                break;
+
+            case "medicine/reminder":
+
+                el("reminder").textContent = value;
+                break;
+
+            case "medicine/morning":
+
+                el("morning").textContent = value;
+                break;
+
+            case "medicine/afternoon":
+
+                el("afternoon").textContent = value;
+                break;
+
+            case "medicine/night":
+
+                el("night").textContent = value;
+                break;
+
+            case "medicine/history":
+
+                const event = document.createElement("p");
+
+                event.textContent = value;
+
+                el("history").prepend(event);
+
+                while (el("history").children.length > 20) {
+                    el("history").lastElementChild.remove();
+                }
+
+                break;
+        }
+    });
+
+    mqttClient.on("error", function (err) {
+
+        el("mqttStatus").textContent =
+            "Connection Error: " + err.message;
+
+        el("mqttStatus").style.background = "#fee2e2";
+        el("mqttStatus").style.color = "#991b1b";
+    });
+
+    mqttClient.on("close", function () {
+
+        deviceOnline = false;
+        subscribed = false;
+
+        el("device").textContent = "Unknown";
+
+        resetReadings();
+
+        if (!el("mqttStatus").textContent.includes("Error") &&
+            !el("mqttStatus").textContent.includes("Failed")) {
+
+            el("mqttStatus").textContent =
+                "EMQX Disconnected";
+        }
+
+        el("mqttStatus").style.background = "#fee2e2";
+        el("mqttStatus").style.color = "#991b1b";
+    });
+};
+
+// ====================================
+// DISCONNECT
+// ====================================
+
+el("disconnectBtn").onclick = function () {
+
+    if (mqttClient) mqttClient.end(true);
+};
+
+// ====================================
+// SENSOR TIMEOUT
+// ====================================
+
+setInterval(function () {
+
+    ["temp", "hum"].forEach(function (id) {
+
+        if (!subscribed ||
+            !deviceOnline ||
+            !lastReading[id] ||
+            Date.now() - lastReading[id] > 15000) {
+
+            el(id).textContent = "N/A";
+        }
+    });
+
+}, 1000);
 
 </script>
 
